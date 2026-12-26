@@ -5,7 +5,16 @@
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
 #endif
 
+/* Thresholds originate in nodes_values (float32). */
 typedef struct {
+    float threshold;
+    int feature; /* -1 marks a leaf */
+    int child[2];
+} TecNode;
+
+typedef struct {
+    TecNode *packed;
+    int comparison;
     int M;
     int *feature;
     double *thr;
@@ -309,6 +318,66 @@ static inline void TreeEnsembleClassifier_apply_post_transform_enum(tec_post_t p
     }
 }
 
+/* Pack only uniform LEQ or GT trees. Both comparisons route NaN to false. */
+static void tec_pack(TreeEnsembleClassifier_Tree *t, int features) {
+    int mode = 0;
+    for (int i = 0; i < t->M; ++i) {
+        int m = t->mode[i];
+        if (!m)
+            continue;
+        if ((m != 1 && m != 4) || (mode && mode != m) || t->miss_true[i] ||
+            (unsigned)t->feature[i] >= (unsigned)features ||
+            (unsigned)t->true_idx[i] >= (unsigned)t->M ||
+            (unsigned)t->false_idx[i] >= (unsigned)t->M)
+            return;
+        mode = m;
+    }
+    if (!mode || (size_t)t->M > SIZE_MAX / sizeof(TecNode))
+        return;
+    TecNode *nodes = (TecNode *)onnx_malloc(sizeof(TecNode) * (size_t)t->M);
+    if (!nodes)
+        return;
+    for (int i = 0; i < t->M; ++i) {
+        nodes[i].feature = t->mode[i] ? t->feature[i] : -1;
+        nodes[i].threshold = (float)t->thr[i];
+        nodes[i].child[0] = t->false_idx[i];
+        nodes[i].child[1] = t->true_idx[i];
+    }
+    t->comparison = mode;
+    t->packed = nodes;
+    onnx_free(t->feature);
+    onnx_free(t->thr);
+    onnx_free(t->mode);
+    onnx_free(t->miss_true);
+    onnx_free(t->true_idx);
+    onnx_free(t->false_idx);
+    t->feature = t->true_idx = t->false_idx = NULL;
+    t->mode = t->miss_true = NULL;
+    t->thr = NULL;
+}
+
+static inline int tec_leaf(const TreeEnsembleClassifier_Tree *t, const double *row) {
+    int idx = t->roots[0];
+    const TecNode *nodes = t->packed;
+    int remaining = t->M;
+    if (t->comparison == 1) {
+        while (remaining-- > 0) {
+            const TecNode *node = &nodes[idx];
+            if (node->feature < 0)
+                return idx;
+            idx = node->child[row[node->feature] <= node->threshold];
+        }
+    } else {
+        while (remaining-- > 0) {
+            const TecNode *node = &nodes[idx];
+            if (node->feature < 0)
+                return idx;
+            idx = node->child[row[node->feature] > node->threshold];
+        }
+    }
+    return -1;
+}
+
 static int TreeEnsembleClassifier_init(struct onnx_node_t *n) {
     if (!n || n->ninput < 1 || !n->inputs[0]) {
         return 0;
@@ -414,7 +483,7 @@ static int TreeEnsembleClassifier_init(struct onnx_node_t *n) {
     }
     onnx_memset(P->trees, 0, sizeof(TreeEnsembleClassifier_Tree) * (size_t)K);
 
-    if (L_values <= 0) {
+    if (L_values != L_tree) {
         TreeEnsembleClassifier_warn(n, "nodes_values is required");
         onnx_free(uniq);
         return 0;
@@ -647,6 +716,7 @@ static int TreeEnsembleClassifier_init(struct onnx_node_t *n) {
                 T->cls_w[pos] = (double)class_weights[j];
             }
         }
+        tec_pack(T, P->F);
         onnx_free(widx);
         onnx_free(cnt);
         onnx_free(nodeids_sorted);
@@ -677,6 +747,8 @@ static int TreeEnsembleClassifier_exit(struct onnx_node_t *n) {
     if (P->trees) {
         for (int ti = 0; ti < P->K; ti++) {
             TreeEnsembleClassifier_Tree *T = &P->trees[ti];
+            if (T->packed)
+                onnx_free(T->packed);
             if (T->feature) {
                 onnx_free(T->feature);
             }
@@ -819,7 +891,8 @@ static void TreeEnsembleClassifier_operator(struct onnx_node_t *n) {
     }
 
     if (UNLIKELY(F != P->F)) {
-        TreeEnsembleClassifier_warn(n, "input feature dimension changed; results may be invalid");
+        TreeEnsembleClassifier_warn(n, "input feature dimension changed");
+        return;
     }
 
     const int E = P->E;
@@ -835,6 +908,19 @@ static void TreeEnsembleClassifier_operator(struct onnx_node_t *n) {
         for (int ti = 0; ti < P->K; ti++) {
             TreeEnsembleClassifier_Tree *T = &P->trees[ti];
             if (UNLIKELY(T->M <= 0 || T->R <= 0 || !T->roots)) {
+                continue;
+            }
+
+            if (T->packed) {
+                int leaf = tec_leaf(T, P->row);
+                if (leaf >= 0) {
+                    int end = T->leaf_ofs[leaf + 1];
+                    for (int p = T->leaf_ofs[leaf]; p < end; ++p) {
+                        int cid = T->cls_ids[p];
+                        if ((unsigned)cid < (unsigned)E)
+                            P->scores[cid] += T->cls_w[p];
+                    }
+                }
                 continue;
             }
 
@@ -893,9 +979,9 @@ static void TreeEnsembleClassifier_operator(struct onnx_node_t *n) {
             }
         }
 
-        int top;
-        TreeEnsembleClassifier_argmax(P->scores, E, &top);
         if (Y) {
+            int top;
+            TreeEnsembleClassifier_argmax(P->scores, E, &top);
             TreeEnsembleClassifier_write_label_if_changed(Y, r, P->is_string_labels, P->labels_i64,
                                                           P->labels_str, top, P->last_top);
         }
